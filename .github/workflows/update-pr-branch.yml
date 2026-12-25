@@ -1,0 +1,40 @@
+name: Update PR branches
+
+# Brings one approved pull request with auto-merge up to date with main. Each push to main, and each run of
+# the workflows below, starts this again for the next one.
+on:
+  push:
+    branches: [main]
+  # A pull request that is behind when it is approved or built does not wait for the schedule. No code of it is run.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Approve and auto-merge, Test Action]
+    types: [completed]
+  schedule:
+    - cron: "32 * * * *" # catches stuck pull requests
+
+# openjavaformat-bot does it all.
+permissions: {}
+
+concurrency: update-pr-branch
+
+jobs:
+  update:
+    name: update
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: bot
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-checks: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # the pull request may change a workflow
+
+      - uses: adRise/update-pr-branch@e96e796f4ab23ab388016fdaed7092de99bd71cf # v0.11.1
+        with:
+          token: ${{ steps.bot.outputs.token }}
+          base: main
+          required_approval_count: 1
+          require_passed_checks: true
