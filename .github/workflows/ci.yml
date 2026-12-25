@@ -104,7 +104,7 @@ jobs:
   build:
     name: build
     needs: [test-changed, test-platforms]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }} # skipped would count as passed
     runs-on: ubuntu-latest
     steps:
       - name: Check that every job passed
