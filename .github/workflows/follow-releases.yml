@@ -4,8 +4,8 @@ name: Follow open-java-format releases
 # any repository that uses the action or the pre-commit hook; the README and the error messages name
 # the version too. Once an hour this compares that file with the latest release of
 # openjavaformat/open-java-format. When a new release is out, the version is replaced in every file
-# that names it, the result is pushed to main, and Test Action is run on it. That run has to be
-# explicit: a push made with the workflow's own token starts no push-triggered workflow.
+# that names it on a branch, and openjavaformat-bot opens a pull request, which automerge.yml approves and
+# queues.
 
 on:
   schedule:
@@ -19,24 +19,35 @@ jobs:
     name: Bump to the latest release
     runs-on: ubuntu-latest
     permissions:
-      contents: write # push to main
-      actions: write # run Test Action
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: bot
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # the force push can bring in workflow changes from main
+
       - name: Bump when a new release is out
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
         run: |
           current=$(cat .open-java-format-version)
           release=$(gh release view --repo openjavaformat/open-java-format --json tagName,publishedAt)
           latest=$(jq -r .tagName <<< "$release")
           published=$(jq -r '.publishedAt[:10]' <<< "$release")
-          if [ "$latest" = "$current" ]; then
-            echo "Already on $current."
+          # Only a higher version number is a bump: a fix for an older line can come out after a newer
+          # line started.
+          newer=$(printf '%s\n' "$current" "$latest" | sort -V | tail -n 1)
+          if [ "$latest" = "$current" ] || [ "$newer" != "$latest" ]; then
+            echo "Already on $current; the latest release is $latest."
             exit 0
           fi
 
@@ -45,6 +56,8 @@ jobs:
           git grep -lF -- "$current" | xargs sed -i "s/${current//./\\.}/$latest/g"
           git diff
 
+          # The branch lives while its pull request is open, and on when that is closed unmerged.
+          branch=follow-releases/open-java-format
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit --all --quiet --file - <<COMMIT
@@ -56,6 +69,20 @@ jobs:
           "$GITHUB_WORKFLOW" workflow:
           $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           COMMIT
+          if git fetch --quiet --depth 1 origin "refs/heads/$branch" 2> /dev/null &&
+            git diff --quiet FETCH_HEAD HEAD -- .open-java-format-version; then
+            echo "$branch has $latest already."
+            exit 0
+          fi
           gh auth setup-git
-          git push origin HEAD:main
-          gh workflow run ci.yml --ref main
+          # Before the push: a branch left without a pull request would hold back the next run.
+          number=$(gh pr list --head "$branch" --json number --jq '.[].number')
+          git push --force origin "HEAD:refs/heads/$branch"
+          title=$(git log -1 --format=%s)
+          body=$(git log -1 --format=%b)
+          if [ -n "$number" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f title="$title" -f body="$body" > /dev/null
+          else
+            gh pr create --head "$branch" --title "$title" --body "$body" ||
+              { git push origin --delete "$branch"; exit 1; }
+          fi

@@ -2,12 +2,12 @@ name: Test Action
 
 on:
   push:
+    branches: [main]
   pull_request:
-  workflow_dispatch: # Follow open-java-format releases runs this on the bump it pushes
+  workflow_dispatch:
 
 # No version anywhere here: the action and the hook read .open-java-format-version from the checkout,
-# the file that Follow open-java-format releases bumps. That workflow pushes with its own token, which
-# may not change a workflow file, so the version must not be written in this one.
+# the file that Follow open-java-format releases bumps.
 jobs:
   test-changed:
     name: Test mode=changed
@@ -100,3 +100,15 @@ jobs:
           printf 'class Hook {\n    int x;\n}\n' > Hook.java
           git add Hook.java
           bash ../pre-commit
+
+  # The check that main's ruleset requires: every job above.
+  build:
+    name: build
+    needs: [test-changed, test-platforms]
+    if: ${{ always() }} # skipped would count as passed
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result) }}
+        run: test "$RESULTS" = success,success

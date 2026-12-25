@@ -1,0 +1,133 @@
+name: Approve and auto-merge
+
+# The required check approve is red until github-actions has approved the pull request. It does so for
+# Dependabot's patch and minor updates and for openjavaformat-bot's pull requests at once, and for everything
+# else when abashev comments "approve". Every pull request into main gets auto-merge when it is opened, and
+# update-pr-branch.yml keeps an approved one up to date with main. The approval covers later pushes too.
+#
+# openjavaformat-bot is our GitHub App. It turns on auto-merge, because a merge made with the workflow's own
+# token starts no push-triggered workflow: neither the deploy nor update-pr-branch.yml.
+on:
+  pull_request:
+  # Runs from main and checks out nothing, so no code of the pull request is run.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
+    types: [created]
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+
+jobs:
+  approve:
+    name: approve
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write # approve
+    steps:
+      # Fails on a Dependabot branch that a person has rewritten: the comment is required then.
+      - id: dependabot
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
+        continue-on-error: true
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
+
+      - name: Approve Dependabot's patch and minor updates and the bot's pull requests
+        if: >-
+          github.event.pull_request.user.login == 'openjavaformat-bot[bot]' ||
+          contains(fromJSON('["version-update:semver-patch", "version-update:semver-minor"]'),
+          steps.dependabot.outputs.update-type)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr review "$PR" --approve
+
+      - name: Look for the approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          approved=$(gh pr view "$PR" --json reviews \
+            --jq '.reviews | any(.state == "APPROVED" and .author.login == "github-actions")')
+          if [ "$approved" != true ]; then
+            echo '::error::Waiting for abashev to comment "approve".'
+            exit 1
+          fi
+
+  # The comment turns it on for the rest: runs of forks get no secrets, GitHub refuses it for drafts, and
+  # only main has a ruleset that holds a pull request back.
+  auto-merge:
+    name: auto-merge
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: bot
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # the pull request may change a workflow
+
+      # Merges at once if nothing holds the pull request back, so main must keep its ruleset.
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: gh pr merge "$PR" --auto --squash
+
+  comment:
+    name: comment
+    if: >-
+      github.event.issue.pull_request && github.event.comment.user.login == 'abashev' &&
+      startsWith(github.event.comment.body, 'approve')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # run the approve check again
+      pull-requests: write # approve
+    steps:
+      # GitHub can leave a line break after the word, and expressions have no trim.
+      - name: Check that the comment says only "approve"
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: tr -d '[:space:]' <<< "$BODY" | grep -ix approve
+
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: bot
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # the pull request may change a workflow
+
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: gh pr merge "$PR" --auto --squash
+
+      - name: Approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr review "$PR" --approve
+
+      # GitHub runs jobs again for 30 days only: push to an older pull request.
+      - name: Run the approve check again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          run=$(gh run list --workflow automerge.yml --event pull_request --commit "$sha" --limit 1 \
+            --json databaseId --jq '.[].databaseId')
+          if [ -z "$run" ]; then
+            echo "No run yet: the next push or reopening starts one."
+            exit 0
+          fi
+          until [ "$(gh run view "$run" --json status --jq .status)" = completed ]; do sleep 5; done
+          if [ "$(gh run view "$run" --json conclusion --jq .conclusion)" = failure ]; then
+            gh run rerun "$run" --failed
+            # The end of this run starts update-pr-branch.yml, which skips a pull request with unfinished checks.
+            while sleep 5; [ "$(gh run view "$run" --json status --jq .status)" != completed ]; do :; done
+          fi

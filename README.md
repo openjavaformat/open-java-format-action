@@ -162,3 +162,7 @@ The hook reads the version from the same [`.open-java-format-version`](#usage) f
 - Windows x86_64
 
 There is no native binary for Windows on ARM or for musl-based Linux such as Alpine.
+
+## Merging pull requests
+
+A pull request is merged by itself once abashev has commented `approve` on it and `build` passes, [as in the docs repository](https://github.com/openjavaformat/docs#merging-pull-requests).
